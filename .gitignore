@@ -1,0 +1,17 @@
+# Python & PyInstaller artifacts
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+
+# Runtime user state, GUI preferences & diagnostics
+bot_state.json
+gui_config.json
+stuck_ads/
+
+# Local APKs & debug screenshots
+apk_raw/
+unpacked/
+*.png
+!autoclicker_mask.png

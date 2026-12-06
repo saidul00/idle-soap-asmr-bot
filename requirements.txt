@@ -1,0 +1,4 @@
+numpy>=2.0.0
+opencv-python>=4.10.0
+pillow>=10.0.0
+pyinstaller>=6.0.0
