@@ -19,12 +19,12 @@ An **offline, non-root Android automation & desktop bot** for **Idle Soap ASMR (
 - **Smart Progression & Color-Validated Upgrades**:
   - **100% Soap Completion Gate**: Only advances to `Next Soap` when both the `Next Soap` button is unlocked and the soap progress indicator confirms `100%`, persisting progress in `bot_state.json`.
   - **Golden Soap Boost Guard**: Detects active Golden Soap via bubble-resilient gold pixel fraction (`>= 30%`) and skips both `Level Up` and `Cut`/`Income`/`Speed` upgrades while Golden Soap locks them.
-  - **Coin-Only Upgrade Detection**: Inspects pill border & white interior RGB values to buy `Cut`, `Income`, and `Speed` upgrades strictly with cash while rejecting magenta `> Free` ad pills.
+  - **Equal Cash Upgrade Balancing**: Inspects pill border & white interior RGB values to buy `Cut`, `Income`, and `Speed` strictly with cash (rejecting magenta `> Free` ad pills), rotating in balanced `1:1:1` order and holding cash up to `18s` when a lagging upgrade needs a little more cash to catch up.
   - **Tier-3 Level-Up Card Selector**: Detects both 2-card and 3-card Level-Up popups; when **Watch Boost & Tier-3 Ads** is enabled on 3-option popups, selects the Tier-3 (rightmost) card, watches the rewarded ad, and returns cleanly.
   - **Boost Stacking Without Redundant Taps**: Template-matches against `autoclicker_mask.png` to skip redundant `Auto-clicker` cards while rotating through active boost slots.
 - **Hybrid Render-Tree + Visual Ad Recovery**:
-  - Checks Android's live view hierarchy (`uiautomator dump`) **first** after ~2.5s to catch `Close`, `Close Ad`, `Skip`, `Dismiss`, `No thanks`, and `×` buttons anywhere on screen — including **mid-screen WebView `Close` links** and **5-second close options**.
-  - Falls back to resolution-scaled, zero-mean OpenCV corner template matching (`X`, `>|`, `>>`, `-->`), blocks repeated false-positive tap coordinates after 2 failed attempts, auto-mutes media audio (`STREAM_MUSIC` = `0`), and runs a wall-clock watchdog (`32s` diagnostics -> `36–44s` corner probes -> `55s` clean recovery).
+  - Checks Android's live view hierarchy (`uiautomator dump`) **first** after ~2.5s to catch rendered `Close`, `Close Ad`, `Skip`, `Dismiss`, `No thanks`, and `×` buttons anywhere on screen — including **mid-screen WebView `Close` links**, **5-second close options**, and accidental **Play Store bottom-sheet overlays** (while skipping unrendered `std < 2.0` placeholders).
+  - Falls back to resolution-scaled, zero-mean OpenCV corner template matching (`X`, `>|`, `>>`, `-->`), puts repeated failed tap coordinates on a `12s` cooldown, auto-mutes media audio (`STREAM_MUSIC` = `0`), and runs a motion-aware watchdog that lets active 45–60s rewarded videos finish cleanly before probing or relaunching (`65s` diagnostics -> `72–80s` probes -> `90–105s` recovery).
 - **Standalone Offline Windows App**: Bundles `soap_bot_gui.py` + `adb.exe` via PyInstaller (`--onedir --windowed`) so it runs offline with no Python or IDE needed.
 
 ---

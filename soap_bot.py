@@ -143,12 +143,18 @@ def find_ui_close_in_xml(
 
     clickable_labeled: List[Tuple[int, int]] = []
     text_labeled: List[Tuple[int, int]] = []
+    vending_close: List[Tuple[int, int]] = []
     unlabeled_right: List[Tuple[int, int, int, int]] = []
     unlabeled_left: List[Tuple[int, int, int, int]] = []
 
+    def has_visible_content(x1: int, y1: int, x2: int, y2: int) -> bool:
+        if img_bgr is None:
+            return True
+        patch = img_bgr[max(0, y1):min(sh, y2), max(0, x1):min(sw, x2)]
+        return patch.size == 0 or float(patch.std()) >= 2.0
+
     for node in root.iter("node"):
-        if node.attrib.get("package", "") == "com.android.vending":
-            continue
+        pkg = node.attrib.get("package", "")
         if node.attrib.get("enabled", "true") != "true":
             continue
         m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
@@ -167,6 +173,15 @@ def find_ui_close_in_xml(
         cd = node.attrib.get("content-desc", "").strip().lower()
         rid = node.attrib.get("resource-id", "").strip().lower()
 
+        if pkg == "com.android.vending":
+            if bw <= 600 and bh <= 220 and (
+                (len(txt) <= 24 and bool(_CLOSE_LABEL_RE.match(txt)))
+                or (len(cd) <= 24 and bool(_CLOSE_LABEL_RE.match(cd)))
+            ):
+                if not is_blocked((cx, cy)):
+                    vending_close.append((cx, cy))
+            continue
+
         if bw <= 600 and bh <= 220:
             label_match = (
                 (len(txt) <= 24 and bool(_CLOSE_LABEL_RE.match(txt)))
@@ -179,7 +194,7 @@ def find_ui_close_in_xml(
                 and not any(k in rid for k in ("report", "feedback", "info", "privacy"))
             )
             if label_match or rid_match:
-                if not is_blocked((cx, cy)):
+                if not is_blocked((cx, cy)) and has_visible_content(x1, y1, x2, y2):
                     (clickable_labeled if clickable else text_labeled).append((cx, cy))
                 continue
 
@@ -195,6 +210,8 @@ def find_ui_close_in_xml(
         return clickable_labeled[0]
     if text_labeled:
         return text_labeled[0]
+    if vending_close:
+        return vending_close[0]
     if not allow_unlabeled:
         return None
 
@@ -783,19 +800,18 @@ def is_level_up_bar_ready(img_bgr: np.ndarray) -> bool:
     return left_yellow and right_yellow
 
 
-def find_affordable_upgrade(img_bgr: np.ndarray) -> Optional[Tuple[str, Tuple[int, int]]]:
-    """
-    Checks Cut, Income, Speed upgrade pills in optimal progression order.
-    With 57 Hz monkey tapping handling tap speed, Cut + Income maximize
-    level-up & cash rate. Strictly rejects magenta `> Free` ad pills.
-    """
+_UPGRADE_SLOTS: Tuple[Tuple[str, int], ...] = (
+    ("Cut", 215),
+    ("Income", 540),
+    ("Speed", 865),
+)
+
+
+def find_all_affordable_upgrades(img_bgr: np.ndarray) -> Dict[str, Tuple[int, int]]:
+    """Returns {name: (cx, cy)} for every cash-affordable Cut/Income/Speed pill (strictly rejecting ads)."""
     h, w = img_bgr.shape[:2]
-    candidates = [
-        ("Cut", 215),
-        ("Income", 540),
-        ("Speed", 865),
-    ]
-    for name, cx_ref in candidates:
+    affordable: Dict[str, Tuple[int, int]] = {}
+    for name, cx_ref in _UPGRADE_SLOTS:
         br, bg, bb = region_mean_rgb(img_bgr, *scale_pt(cx_ref - 40, 1910, w, h), *scale_pt(cx_ref + 40, 1913, w, h))
         b2r, b2g, b2b = region_mean_rgb(img_bgr, *scale_pt(cx_ref - 40, 1994, w, h), *scale_pt(cx_ref + 40, 1997, w, h))
         ir, ig, ib = region_mean_rgb(img_bgr, *scale_pt(cx_ref - 50, 1916, w, h), *scale_pt(cx_ref + 50, 1920, w, h))
@@ -813,9 +829,58 @@ def find_affordable_upgrade(img_bgr: np.ndarray) -> Optional[Tuple[str, Tuple[in
         has_bot_green = (b2g > 160 and b2r < 85 and b2b < 130 and (b2g - b2r) > 100)
         has_white_pill = (min(ir, ig, ib) > 230 and min(lr, lg, lb) > 230)
         if has_top_green and has_bot_green and has_white_pill:
-            return name, scale_pt(cx_ref, 1955, w, h)
+            affordable[name] = scale_pt(cx_ref, 1955, w, h)
+    return affordable
 
+
+def find_affordable_upgrade(
+    img_bgr: np.ndarray, priority_order: Optional[List[str]] = None
+) -> Optional[Tuple[str, Tuple[int, int]]]:
+    """Returns the first affordable Cut/Income/Speed cash upgrade pill according to `priority_order`."""
+    affordable = find_all_affordable_upgrades(img_bgr)
+    order = priority_order if priority_order is not None else [n for n, _ in _UPGRADE_SLOTS]
+    for name in order:
+        if name in affordable:
+            return name, affordable[name]
     return None
+
+
+def select_balanced_upgrade(
+    img_bgr: np.ndarray,
+    counts: Dict[str, int],
+    next_idx: int = 0,
+    wait_since: Optional[float] = None,
+    now: Optional[float] = None,
+    max_hold_s: float = 18.0,
+) -> Tuple[Optional[Tuple[str, Tuple[int, int]]], Optional[float], Optional[str]]:
+    """
+    Keeps Cut, Income, and Speed leveling equally:
+    1) Always buys an affordable upgrade whose session/persisted count is at `min_count`.
+    2) If only already-ahead upgrades are affordable, holds cash up to `max_hold_s` so the
+       lagging upgrade can accumulate enough cash instead of being starved.
+    """
+    affordable = find_all_affordable_upgrades(img_bgr)
+    if not affordable:
+        return None, None, None
+
+    ts = time.monotonic() if now is None else now
+    names = [n for n, _ in _UPGRADE_SLOTS]
+    rotated = [names[(next_idx + i) % len(names)] for i in range(len(names))]
+    min_cnt = min(int(counts.get(n, 0)) for n in names)
+
+    for name in rotated:
+        if int(counts.get(name, 0)) == min_cnt and name in affordable:
+            return (name, affordable[name]), None, None
+
+    lagging = [n for n in rotated if int(counts.get(n, 0)) == min_cnt]
+    if wait_since is None:
+        return None, ts, lagging[0]
+    if (ts - wait_since) < max_hold_s:
+        return None, wait_since, None
+
+    for name in sorted(affordable, key=lambda n: (int(counts.get(n, 0)), rotated.index(n))):
+        return (name, affordable[name]), None, None
+    return None, None, None
 
 
 def _build_x_template() -> np.ndarray:
@@ -966,14 +1031,36 @@ def save_stuck_ad_diagnostic(adb: AdbClient, img_bgr: Optional[np.ndarray], tag:
         pass
 
 
+def _active_blocked_pts(
+    state: Dict[str, Any], key_prefix: str, now: Optional[float] = None
+) -> List[Tuple[int, int]]:
+    ts = time.monotonic() if now is None else now
+    blocked_key = f"blocked_{key_prefix}"
+    entries = state.get(blocked_key, [])
+    active: List[Tuple[Tuple[int, int], float]] = []
+    pts: List[Tuple[int, int]] = []
+    for item in entries:
+        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], (int, float)):
+            if ts < float(item[1]):
+                active.append((item[0], float(item[1])))
+                pts.append(item[0])
+        elif isinstance(item, tuple):
+            active.append((item, ts + 12.0))
+            pts.append(item)
+    state[blocked_key] = active
+    return pts
+
+
 def _record_tap_attempt(
     state: Dict[str, Any],
     pt: Tuple[int, int],
     key_prefix: str,
     max_repeats: int,
     tol: int,
+    cooldown_s: float = 12.0,
 ) -> None:
-    """Blocks a repeatedly tapped ad coordinate if consecutive taps fail to exit the ad."""
+    """Temporarily cools down a repeatedly tapped ad coordinate if consecutive taps fail to exit."""
+    now = time.monotonic()
     last_key = f"last_{key_prefix}_pt"
     rep_key = f"{key_prefix}_repeat"
     blocked_key = f"blocked_{key_prefix}"
@@ -982,9 +1069,11 @@ def _record_tap_attempt(
     state[last_key] = pt
     state[rep_key] = rep
     if rep >= max_repeats:
+        _active_blocked_pts(state, key_prefix, now=now)
         blocked = state.setdefault(blocked_key, [])
-        if not any(_points_near(pt, bp, tol=tol) for bp in blocked):
-            blocked.append(pt)
+        if not any(_points_near(pt, bp, tol=tol) for bp, _ in blocked):
+            blocked.append((pt, now + cooldown_s))
+            state[rep_key] = 0
 
 
 def handle_non_game_screen(
@@ -995,11 +1084,12 @@ def handle_non_game_screen(
     expecting_rewarded_ad: bool = False,
     ad_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, int]:
-    """Handles interstitial/rewarded ad activities or external redirects with stuck-ad watchdog."""
+    """Handles interstitial/rewarded ad activities or external redirects with motion-aware watchdog."""
     state = ad_state if ad_state is not None else {}
     tol = max(24, int(round(26 * (img_bgr.shape[1] / REF_W)))) if img_bgr is not None else 26
-    blocked_vis: List[Tuple[int, int]] = state.setdefault("blocked_vis", [])
-    blocked_ui: List[Tuple[int, int]] = state.setdefault("blocked_ui", [])
+    now = time.monotonic()
+    blocked_vis = _active_blocked_pts(state, "vis", now=now)
+    blocked_ui = _active_blocked_pts(state, "ui", now=now)
 
     activity = adb.get_resumed_activity()
     if activity and " u0 " in activity and GAME_PACKAGE not in activity:
@@ -1015,9 +1105,19 @@ def handle_non_game_screen(
     outside_ticks = 0
     if activity and GAME_PACKAGE in activity and GAME_ACTIVITY not in activity:
         ad_wait_ticks += 1
-        now = time.monotonic()
         ad_start_ts = float(state.setdefault("ad_start_ts", now))
         ad_elapsed = now - ad_start_ts
+
+        # Track whether the ad video/animation is still actively changing pixels
+        last_motion_ts = float(state.setdefault("last_motion_ts", now))
+        if img_bgr is not None:
+            thumb = cv2.resize(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), (64, 128))
+            prev_thumb = state.get("prev_thumb")
+            if prev_thumb is not None and float(np.abs(thumb.astype(np.int16) - prev_thumb.astype(np.int16)).mean()) > 2.5:
+                last_motion_ts = now
+                state["last_motion_ts"] = last_motion_ts
+            state["prev_thumb"] = thumb
+        stagnant_s = now - last_motion_ts
 
         # Fast recovery if an ad activity crashed/rendered solid black for >= 6s
         if ad_wait_ticks >= 3 and ad_elapsed >= 6.0 and img_bgr is not None:
@@ -1042,11 +1142,11 @@ def handle_non_game_screen(
                     time.sleep(0.9)
                     return ad_wait_ticks, 0
 
-        # 1) Query rendered UI tree FIRST (from ~2.5s+) so 5s Close/Skip buttons (incl. mid-screen)
-        #    are caught right at render time instead of relying on slow/corner visual matching.
+        # 1) Query rendered UI tree FIRST (from ~2.5s+) so 5s Close/Skip buttons (incl. mid-screen
+        #    and accidental Play Store bottom-sheet overlays) are closed right at render time.
         if ad_wait_ticks >= 2:
-            allow_unlabeled = ad_elapsed >= (11.0 if expecting_rewarded_ad else 2.5)
-            allow_tl_unlabeled = ad_elapsed >= (16.0 if expecting_rewarded_ad else 5.0)
+            allow_unlabeled = ad_elapsed >= (12.0 if expecting_rewarded_ad else 2.5)
+            allow_tl_unlabeled = ad_elapsed >= (18.0 if expecting_rewarded_ad else 5.0)
             ui_close = adb.find_ui_close_point(
                 img_bgr,
                 allow_top_left_unlabeled=allow_tl_unlabeled,
@@ -1074,13 +1174,20 @@ def handle_non_game_screen(
                 time.sleep(0.9)
                 return ad_wait_ticks, 0
 
-        # 3) Wall-clock watchdog (keeps 30s videos intact while catching 5s closes fast)
-        if ad_elapsed >= 32.0 and not state.get("diag_saved"):
+        # 3) Motion-aware wall-clock watchdog (never interrupts 45-60s rewarded videos prematurely)
+        diag_thresh = 65.0 if expecting_rewarded_ad else 28.0
+        if ad_elapsed >= diag_thresh and not state.get("diag_saved"):
             save_stuck_ad_diagnostic(adb, img_bgr, "stuck_ad")
             state["diag_saved"] = True
 
+        probe_start = 72.0 if expecting_rewarded_ad else 34.0
         probe_idx = int(state.get("probe_idx", 0))
-        if probe_idx < 3 and ad_elapsed >= (36.0 + 4.0 * probe_idx) and img_bgr is not None:
+        if (
+            probe_idx < 3
+            and ad_elapsed >= (probe_start + 4.0 * probe_idx)
+            and (not expecting_rewarded_ad or stagnant_s >= 6.0 or ad_elapsed >= 80.0)
+            and img_bgr is not None
+        ):
             h, w = img_bgr.shape[:2]
             corner_pts = [scale_pt(995, 175, w, h), scale_pt(67, 168, w, h), scale_pt(986, 254, w, h)]
             pt = corner_pts[probe_idx]
@@ -1090,8 +1197,9 @@ def handle_non_game_screen(
             time.sleep(0.9)
             return ad_wait_ticks, 0
 
-        if ad_elapsed >= 55.0:
-            print("[AD] Watchdog: ad deadlocked >55s; relaunching game cleanly", flush=True)
+        relaunch_thresh = 90.0 if expecting_rewarded_ad else 48.0
+        if ad_elapsed >= relaunch_thresh and (not expecting_rewarded_ad or stagnant_s >= 10.0 or ad_elapsed >= 105.0):
+            print(f"[AD] Watchdog: ad deadlocked >{int(ad_elapsed)}s; relaunching game cleanly", flush=True)
             adb.run(["shell", "am", "force-stop", GAME_PACKAGE], timeout=6.0)
             time.sleep(0.5)
             adb.bring_game_to_front()
@@ -1100,7 +1208,8 @@ def handle_non_game_screen(
             return 0, 0
 
         last_back_ts = float(state.get("last_back_ts", 0.0))
-        if ad_elapsed >= 12.0 and (now - last_back_ts) >= 4.5:
+        back_start = 48.0 if expecting_rewarded_ad else 12.0
+        if ad_elapsed >= back_start and (now - last_back_ts) >= 4.5:
             state["last_back_ts"] = now
             print("[AD] Sending BACK keyevent to dismiss ad", flush=True)
             adb.back()
@@ -1206,6 +1315,17 @@ def run_bot(
         print("[AUDIO] Media volume locked at 0", flush=True)
 
     state = load_bot_state()
+    saved_counts = state.get("upgrade_counts", {})
+    upgrade_counts: Dict[str, int] = {
+        n: int(saved_counts.get(n, 0)) if isinstance(saved_counts, dict) else 0
+        for n, _ in _UPGRADE_SLOTS
+    }
+    if upgrade_counts:
+        base_cnt = min(upgrade_counts.values())
+        upgrade_counts = {k: v - base_cnt for k, v in upgrade_counts.items()}
+    next_upgrade_idx = int(state.get("next_upgrade_idx", 0)) % len(_UPGRADE_SLOTS)
+    upgrade_wait_since: Optional[float] = None
+    upgrade_hold_logged: Optional[str] = None
     if rewind_prev is None:
         should_rewind = not bool(state.get("rewind_verified", False))
     else:
@@ -1400,14 +1520,36 @@ def run_bot(
                 time.sleep(1.1)
                 continue
 
-            # 5. Affordable cash upgrade check (disabled during Golden Soap; strictly rejects ads)
-            upgrade = find_affordable_upgrade(img) if not golden_active else None
-            if upgrade is not None:
-                name, (ux, uy) = upgrade
-                print(f"[CYCLE {cycle}] Buying affordable '{name}' upgrade at ({ux}, {uy})", flush=True)
-                adb.tap(ux, uy)
-                time.sleep(0.05)
-                continue
+            # 5. Balanced cash upgrade check (levels Cut, Income, Speed equally; disabled during Golden Soap)
+            if not golden_active:
+                upgrade, upgrade_wait_since, hold_name = select_balanced_upgrade(
+                    img,
+                    counts=upgrade_counts,
+                    next_idx=next_upgrade_idx,
+                    wait_since=upgrade_wait_since,
+                    now=now,
+                )
+                if upgrade is not None:
+                    name, (ux, uy) = upgrade
+                    slot_names = [n for n, _ in _UPGRADE_SLOTS]
+                    upgrade_counts[name] = upgrade_counts.get(name, 0) + 1
+                    base_cnt = min(upgrade_counts.values())
+                    upgrade_counts = {k: v - base_cnt for k, v in upgrade_counts.items()}
+                    next_upgrade_idx = (slot_names.index(name) + 1) % len(slot_names)
+                    state["upgrade_counts"] = upgrade_counts
+                    state["next_upgrade_idx"] = next_upgrade_idx
+                    save_bot_state(state)
+                    upgrade_hold_logged = None
+                    print(f"[CYCLE {cycle}] Buying balanced '{name}' upgrade at ({ux}, {uy})", flush=True)
+                    adb.tap(ux, uy)
+                    time.sleep(0.05)
+                    continue
+                if hold_name is not None and hold_name != upgrade_hold_logged:
+                    upgrade_hold_logged = hold_name
+                    print(f"[CYCLE {cycle}] Holding cash for lagging '{hold_name}' upgrade", flush=True)
+            else:
+                upgrade_wait_since = None
+                upgrade_hold_logged = None
 
             # 6. Left-side boost stacking (coupons always; rewarded ads when --watch-boosts is enabled)
             boost_ready = (now - last_boost_tap) >= 8.0
