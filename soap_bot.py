@@ -807,15 +807,19 @@ _UPGRADE_SLOTS: Tuple[Tuple[str, int], ...] = (
 )
 
 
-def find_all_affordable_upgrades(img_bgr: np.ndarray) -> Dict[str, Tuple[int, int]]:
-    """Returns {name: (cx, cy)} for every cash-affordable Cut/Income/Speed pill (strictly rejecting ads)."""
+def inspect_upgrade_cards(img_bgr: np.ndarray) -> Dict[str, Tuple[str, Tuple[int, int]]]:
+    """
+    Inspects Cut, Income, and Speed upgrade pills and returns {name: (status, (cx, cy))},
+    where status is 'cash' (green border + white interior), 'ad' (magenta `> Free`), or 'locked' (gray).
+    """
     h, w = img_bgr.shape[:2]
-    affordable: Dict[str, Tuple[int, int]] = {}
+    cards: Dict[str, Tuple[str, Tuple[int, int]]] = {}
     for name, cx_ref in _UPGRADE_SLOTS:
         br, bg, bb = region_mean_rgb(img_bgr, *scale_pt(cx_ref - 40, 1910, w, h), *scale_pt(cx_ref + 40, 1913, w, h))
         b2r, b2g, b2b = region_mean_rgb(img_bgr, *scale_pt(cx_ref - 40, 1994, w, h), *scale_pt(cx_ref + 40, 1997, w, h))
         ir, ig, ib = region_mean_rgb(img_bgr, *scale_pt(cx_ref - 50, 1916, w, h), *scale_pt(cx_ref + 50, 1920, w, h))
         lr, lg, lb = region_mean_rgb(img_bgr, *scale_pt(cx_ref - 50, 1982, w, h), *scale_pt(cx_ref + 50, 1986, w, h))
+        pt = scale_pt(cx_ref, 1955, w, h)
 
         if (
             is_magenta_ad(ir, ig, ib)
@@ -823,14 +827,19 @@ def find_all_affordable_upgrades(img_bgr: np.ndarray) -> Dict[str, Tuple[int, in
             or is_magenta_ad(br, bg, bb)
             or is_magenta_ad(b2r, b2g, b2b)
         ):
+            cards[name] = ("ad", pt)
             continue
 
         has_top_green = (bg > 160 and br < 85 and bb < 130 and (bg - br) > 100)
         has_bot_green = (b2g > 160 and b2r < 85 and b2b < 130 and (b2g - b2r) > 100)
         has_white_pill = (min(ir, ig, ib) > 230 and min(lr, lg, lb) > 230)
-        if has_top_green and has_bot_green and has_white_pill:
-            affordable[name] = scale_pt(cx_ref, 1955, w, h)
-    return affordable
+        cards[name] = ("cash" if (has_top_green and has_bot_green and has_white_pill) else "locked", pt)
+    return cards
+
+
+def find_all_affordable_upgrades(img_bgr: np.ndarray) -> Dict[str, Tuple[int, int]]:
+    """Returns {name: (cx, cy)} for every cash-affordable Cut/Income/Speed pill (strictly rejecting ads)."""
+    return {name: pt for name, (status, pt) in inspect_upgrade_cards(img_bgr).items() if status == "cash"}
 
 
 def find_affordable_upgrade(
@@ -851,36 +860,60 @@ def select_balanced_upgrade(
     next_idx: int = 0,
     wait_since: Optional[float] = None,
     now: Optional[float] = None,
-    max_hold_s: float = 18.0,
-) -> Tuple[Optional[Tuple[str, Tuple[int, int]]], Optional[float], Optional[str]]:
+    max_hold_s: float = 25.0,
+    allow_ad: bool = False,
+    ad_ready: bool = False,
+    max_lead: int = 2,
+) -> Tuple[Optional[Tuple[str, Tuple[int, int], bool]], Optional[float], Optional[str]]:
     """
     Keeps Cut, Income, and Speed leveling equally:
-    1) Always buys an affordable upgrade whose session/persisted count is at `min_count`.
-    2) If only already-ahead upgrades are affordable, holds cash up to `max_hold_s` so the
-       lagging upgrade can accumulate enough cash instead of being starved.
+    1) Always buys a cash-affordable upgrade whose count is at `min_count`.
+    2) If a lagging (`min_count`) slot is stuck on magenta `> Free` and `allow_ad and ad_ready`,
+       selects that `> Free` upgrade ad so it never freezes 10+ levels behind.
+    3) Holds cash (and caps lead at `max_lead`) rather than endlessly advancing Cut/Income
+       while Speed (or another lagging slot) needs cash or ad catch-up.
     """
-    affordable = find_all_affordable_upgrades(img_bgr)
-    if not affordable:
-        return None, None, None
-
+    cards = inspect_upgrade_cards(img_bgr)
     ts = time.monotonic() if now is None else now
     names = [n for n, _ in _UPGRADE_SLOTS]
     rotated = [names[(next_idx + i) % len(names)] for i in range(len(names))]
     min_cnt = min(int(counts.get(n, 0)) for n in names)
+    max_cnt = max(int(counts.get(n, 0)) for n in names)
 
+    # 1. Prefer cash upgrade on any slot at min_count
     for name in rotated:
-        if int(counts.get(name, 0)) == min_cnt and name in affordable:
-            return (name, affordable[name]), None, None
+        if int(counts.get(name, 0)) == min_cnt and cards[name][0] == "cash":
+            return (name, cards[name][1], False), None, None
 
     lagging = [n for n in rotated if int(counts.get(n, 0)) == min_cnt]
-    if wait_since is None:
-        return None, ts, lagging[0]
-    if (ts - wait_since) < max_hold_s:
-        return None, wait_since, None
 
-    for name in sorted(affordable, key=lambda n: (int(counts.get(n, 0)), rotated.index(n))):
-        return (name, affordable[name]), None, None
-    return None, None, None
+    # 2. If a lagging slot is showing magenta `> Free`, use rewarded ad when allowed & cooled down
+    if allow_ad and ad_ready:
+        for name in lagging:
+            if cards[name][0] == "ad":
+                if max_cnt > min_cnt or (wait_since is not None and (ts - wait_since) >= 4.0):
+                    return (name, cards[name][1], True), None, None
+
+    # 3. Hold cash if only ahead upgrades are cash-affordable, respecting max_lead
+    cash_slots = [n for n in rotated if cards[n][0] == "cash"]
+    if not cash_slots:
+        # Even if no cash slot is green, start wait timer when an ad slot exists at equal count
+        if allow_ad and any(cards[n][0] == "ad" for n in lagging):
+            return None, (ts if wait_since is None else wait_since), None
+        return None, None, None
+
+    new_wait = ts if wait_since is None else wait_since
+    if wait_since is None:
+        return None, new_wait, lagging[0]
+
+    hold_limit = 60.0 if not allow_ad else max_hold_s
+    if (ts - wait_since) >= hold_limit:
+        for name in sorted(cash_slots, key=lambda n: (int(counts.get(n, 0)), rotated.index(n))):
+            if allow_ad and (int(counts.get(name, 0)) - min_cnt) >= max_lead:
+                continue
+            return (name, cards[name][1], False), None, None
+
+    return None, new_wait, None
 
 
 def _build_x_template() -> np.ndarray:
@@ -1326,6 +1359,19 @@ def run_bot(
     next_upgrade_idx = int(state.get("next_upgrade_idx", 0)) % len(_UPGRADE_SLOTS)
     upgrade_wait_since: Optional[float] = None
     upgrade_hold_logged: Optional[str] = None
+    pending_ad_upgrade: Optional[str] = None
+    upgrade_ad_retry_after = 0.0
+
+    def record_upgrade(name: str) -> None:
+        nonlocal upgrade_counts, next_upgrade_idx
+        slot_names = [n for n, _ in _UPGRADE_SLOTS]
+        upgrade_counts[name] = upgrade_counts.get(name, 0) + 1
+        base_cnt = min(upgrade_counts.values())
+        upgrade_counts = {k: v - base_cnt for k, v in upgrade_counts.items()}
+        next_upgrade_idx = (slot_names.index(name) + 1) % len(slot_names)
+        state["upgrade_counts"] = upgrade_counts
+        state["next_upgrade_idx"] = next_upgrade_idx
+        save_bot_state(state)
     if rewind_prev is None:
         should_rewind = not bool(state.get("rewind_verified", False))
     else:
@@ -1461,10 +1507,23 @@ def run_bot(
                 continue
 
             restore_audio()
+            prev_ad_ticks = ad_wait_ticks
             ad_wait_ticks = 0
             outside_ticks = 0
             ad_state.clear()
-            if expecting_rewarded_ad:
+            if pending_ad_upgrade is not None:
+                if prev_ad_ticks >= 1:
+                    record_upgrade(pending_ad_upgrade)
+                    print(
+                        f"[CYCLE {cycle}] Credited '{pending_ad_upgrade}' (> Free ad) -> counts={upgrade_counts}",
+                        flush=True,
+                    )
+                    upgrade_ad_retry_after = time.monotonic() + 8.0
+                else:
+                    upgrade_ad_retry_after = time.monotonic() + 20.0
+                pending_ad_upgrade = None
+                expecting_rewarded_ad = False
+            elif expecting_rewarded_ad:
                 # Just returned from a boost rewarded ad: clear cooldown so remaining slots stack immediately!
                 expecting_rewarded_ad = False
                 last_boost_tap = 0.0
@@ -1520,7 +1579,7 @@ def run_bot(
                 time.sleep(1.1)
                 continue
 
-            # 5. Balanced cash upgrade check (levels Cut, Income, Speed equally; disabled during Golden Soap)
+            # 5. Balanced upgrade check (keeps Cut, Income, Speed equal; uses > Free ad for lagging slots)
             if not golden_active:
                 upgrade, upgrade_wait_since, hold_name = select_balanced_upgrade(
                     img,
@@ -1528,19 +1587,29 @@ def run_bot(
                     next_idx=next_upgrade_idx,
                     wait_since=upgrade_wait_since,
                     now=now,
+                    allow_ad=watch_boosts,
+                    ad_ready=(now >= upgrade_ad_retry_after),
                 )
                 if upgrade is not None:
-                    name, (ux, uy) = upgrade
-                    slot_names = [n for n, _ in _UPGRADE_SLOTS]
-                    upgrade_counts[name] = upgrade_counts.get(name, 0) + 1
-                    base_cnt = min(upgrade_counts.values())
-                    upgrade_counts = {k: v - base_cnt for k, v in upgrade_counts.items()}
-                    next_upgrade_idx = (slot_names.index(name) + 1) % len(slot_names)
-                    state["upgrade_counts"] = upgrade_counts
-                    state["next_upgrade_idx"] = next_upgrade_idx
-                    save_bot_state(state)
+                    name, (ux, uy), is_ad_upg = upgrade
                     upgrade_hold_logged = None
-                    print(f"[CYCLE {cycle}] Buying balanced '{name}' upgrade at ({ux}, {uy})", flush=True)
+                    if is_ad_upg:
+                        pending_ad_upgrade = name
+                        expecting_rewarded_ad = True
+                        upgrade_ad_retry_after = now + 8.0
+                        ad_state["ad_start_ts"] = now
+                        print(
+                            f"[CYCLE {cycle}] Watching lagging '{name}' (> Free) upgrade ad at ({ux}, {uy})",
+                            flush=True,
+                        )
+                        adb.tap(ux, uy)
+                        time.sleep(1.8)
+                        continue
+                    record_upgrade(name)
+                    print(
+                        f"[CYCLE {cycle}] Buying balanced '{name}' upgrade at ({ux}, {uy}) -> counts={upgrade_counts}",
+                        flush=True,
+                    )
                     adb.tap(ux, uy)
                     time.sleep(0.05)
                     continue
